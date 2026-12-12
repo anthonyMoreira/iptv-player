@@ -55,7 +55,7 @@ pub fn show_login_view(ui: &mut Ui, state: &mut LoginFormState) -> LoginAction {
                 ui.set_width(540.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Lecteur IPTV")
+                        RichText::new("Lecteur IPTV d'Anthony")
                             .size(26.0)
                             .strong()
                             .color(Color32::WHITE),

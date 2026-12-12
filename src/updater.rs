@@ -95,18 +95,23 @@ fn select_windows_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
             && !lower.contains("aarch64")
     };
 
+    let is_installer = |lower: &str| lower.contains("setup") || lower.contains("installer");
+
     // Priority 1: Windows x64 zip archive
     if let Some(a) = assets.iter().find(|a| {
         let l = a.name.to_lowercase();
-        l.ends_with(".zip") && is_windows_arch(&l) && (l.contains("win") || l.contains("x86_64") || l.contains("x64"))
+        l.ends_with(".zip")
+            && is_windows_arch(&l)
+            && !is_installer(&l)
+            && (l.contains("win") || l.contains("x86_64") || l.contains("x64"))
     }) {
         return Some(a);
     }
 
-    // Priority 2: Direct Windows .exe binary
+    // Priority 2: Direct standalone Windows .exe binary (excluding Setup installers)
     if let Some(a) = assets.iter().find(|a| {
         let l = a.name.to_lowercase();
-        l.ends_with(".exe") && is_windows_arch(&l)
+        l.ends_with(".exe") && is_windows_arch(&l) && !is_installer(&l)
     }) {
         return Some(a);
     }
@@ -295,16 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn picks_windows_x64_zip_over_linux_and_macos() {
+    fn picks_windows_x64_zip_and_ignores_setup_installer_exe() {
         let assets = vec![
+            GithubAsset {
+                name: "iptv-player-setup-windows-x86_64.exe".into(),
+                browser_download_url: "https://example.test/setup.exe".into(),
+                size: 500,
+            },
             GithubAsset {
                 name: "iptv-player-linux-x86_64.tar.gz".into(),
                 browser_download_url: "https://example.test/linux".into(),
-                size: 100,
-            },
-            GithubAsset {
-                name: "iptv-player-macos-arm64.zip".into(),
-                browser_download_url: "https://example.test/mac".into(),
                 size: 100,
             },
             GithubAsset {
@@ -315,6 +320,22 @@ mod tests {
         ];
         let picked = select_windows_asset(&assets).expect("must pick windows zip");
         assert_eq!(picked.name, "iptv-player-windows-x86_64.zip");
+
+        // Even if only setup .exe and raw .exe exist, must pick raw .exe, never setup .exe
+        let exe_only = vec![
+            GithubAsset {
+                name: "iptv-player-setup-windows-x86_64.exe".into(),
+                browser_download_url: "https://example.test/setup.exe".into(),
+                size: 500,
+            },
+            GithubAsset {
+                name: "iptv-player-windows-x86_64.exe".into(),
+                browser_download_url: "https://example.test/raw.exe".into(),
+                size: 200,
+            },
+        ];
+        let picked2 = select_windows_asset(&exe_only).expect("must pick raw exe");
+        assert_eq!(picked2.name, "iptv-player-windows-x86_64.exe");
     }
 
     #[test]

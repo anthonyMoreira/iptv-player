@@ -1,6 +1,6 @@
-# Lecteur IPTV (Windows — 100 % Rust)
+# Lecteur IPTV d'Anthony (Windows — 100 % Rust)
 
-Lecteur IPTV natif pour Windows écrit intégralement en **Rust** (`egui` / `eframe` + OpenGL `glow`) avec décodage vidéo accéléré par matériel via **`libmpv`**, conçu pour les serveurs compatibles **Xtream Codes API** (`player_api.php` et liens `get.php`).
+**Lecteur IPTV d'Anthony** (*Anthony IPTV Player*) est un lecteur IPTV natif pour Windows écrit intégralement en **Rust** (`egui` / `eframe` + OpenGL `glow`) avec décodage vidéo accéléré par matériel via **`libmpv`**, conçu pour les serveurs compatibles **Xtream Codes API** (`player_api.php` et liens `get.php`).
 
 ## Fonctionnalités
 
@@ -14,11 +14,15 @@ Lecteur IPTV natif pour Windows écrit intégralement en **Rust** (`egui` / `efr
 
 ---
 
-## Installation (binaire prêt à l'emploi)
+## Installation (Windows x64)
 
-1. Téléchargez **`iptv-player-windows-x86_64.zip`** depuis la page [Releases](https://github.com/anthonyMoreira/iptv-player/releases).
-2. Extrayez l'archive (`iptv-player.exe` + `libmpv-2.dll` doivent rester dans le même dossier).
-3. Lancez `iptv-player.exe` et collez votre lien Xtream Codes (`get.php?...`).
+### Installeur Windows (recommandé)
+1. Téléchargez **`iptv-player-setup-windows-x86_64.exe`** depuis la page [Releases](https://github.com/anthonyMoreira/iptv-player/releases).
+2. Lancez l'installeur : il installe `iptv-player.exe` (CRT statique, sans dépendance Visual C++ externe) et `libmpv-2.dll`, crée automatiquement les raccourcis dans le **Menu Démarrer** et sur le **Bureau** (avec option facultative *Démarrage Windows*), et installe par utilisateur afin que l'auto-updater intégré fonctionne sans invite UAC.
+3. Ouvrez **Lecteur IPTV d'Anthony** et collez votre lien Xtream Codes (`get.php?...`).
+
+### Archive portable
+Téléchargez **`iptv-player-windows-x86_64.zip`** depuis [Releases](https://github.com/anthonyMoreira/iptv-player/releases), extrayez `iptv-player.exe` et `libmpv-2.dll` dans un même dossier, puis lancez `iptv-player.exe`.
 
 ---
 
@@ -39,6 +43,9 @@ cargo build --release
 
 # 3. Lancer l'application
 .\target\release\iptv-player.exe
+
+# 4. (Optionnel) Construire l'installeur Windows (nécessite Inno Setup 6)
+powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ```
 
 ---
@@ -89,4 +96,4 @@ cargo clippy --all-targets -- -D warnings
    git tag v0.1.1
    git push origin v0.1.1
    ```
-3. Le workflow `.github/workflows/release.yml` compile automatiquement la build Windows x64, génère `iptv-player-windows-x86_64.zip`, `iptv-player-windows-x86_64.exe` et `SHA256SUMS.txt`, et publie la release qui sera détectée automatiquement par les installations existantes.
+3. Le workflow `.github/workflows/release.yml` compile automatiquement la build Windows x64, génère l'installeur **`iptv-player-setup-windows-x86_64.exe`**, l'archive **`iptv-player-windows-x86_64.zip`**, `iptv-player-windows-x86_64.exe` et `SHA256SUMS.txt`, et publie la release qui sera détectée automatiquement par les installations existantes.

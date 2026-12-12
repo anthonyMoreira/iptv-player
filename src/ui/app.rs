@@ -311,7 +311,7 @@ impl IptvApp {
             .fixed_size(egui::vec2(460.0, 260.0))
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new(format!("Lecteur IPTV v{CURRENT_VERSION}"))
+                    RichText::new(format!("Lecteur IPTV d'Anthony v{CURRENT_VERSION}"))
                         .size(16.0)
                         .strong()
                         .color(Color32::WHITE),
@@ -1460,8 +1460,8 @@ impl eframe::App for IptvApp {
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.label(
-                            RichText::new("Lecteur IPTV")
-                                .size(16.0)
+                            RichText::new("Lecteur IPTV d'Anthony")
+                                .size(15.5)
                                 .strong()
                                 .color(Color32::WHITE),
                         );
@@ -1486,7 +1486,7 @@ impl eframe::App for IptvApp {
                         ui.separator();
                         let search_resp = ui.add(
                             TextEdit::singleline(&mut self.search_query)
-                                .desired_width(210.0)
+                                .desired_width(185.0)
                                 .hint_text("Rechercher (55 000+ titres)..."),
                         );
                         if search_resp.changed() {

@@ -1,7 +1,20 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use iptv_player::ui::{AppLaunchConfig, IptvApp};
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
 
 fn parse_launch_config() -> AppLaunchConfig {
     let mut args = std::env::args().skip(1);
@@ -49,17 +62,22 @@ fn main() -> eframe::Result<()> {
     let exit_code_slot: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
     let exit_code_for_app = exit_code_slot.clone();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Lecteur IPTV d'Anthony")
+        .with_inner_size([1280.0, 740.0])
+        .with_min_inner_size([960.0, 560.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Lecteur IPTV")
-            .with_inner_size([1280.0, 740.0])
-            .with_min_inner_size([900.0, 560.0]),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 
     let run_res = eframe::run_native(
-        "Lecteur IPTV",
+        "Lecteur IPTV d'Anthony",
         native_options,
         Box::new(move |cc| {
             let app = IptvApp::new(cc, config);
