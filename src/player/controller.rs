@@ -98,7 +98,8 @@ unsafe extern "C" fn on_mpv_render_update(ctx: *mut c_void) {
     }
 }
 
-/// GPU-backed OpenGL FBO + `libmpv-2.dll` player with strict single-connection control.
+/// GPU-backed OpenGL FBO + `libmpv-2.dll` player with automatic software-render fallback
+/// and strict single-connection control.
 pub struct MpvPlayer {
     lib: MpvLib,
     handle: *mut MpvHandle,
@@ -106,10 +107,15 @@ pub struct MpvPlayer {
     _gl_loader: Option<Box<WinGlLoader>>,
     repaint_state: Box<RepaintState>,
 
-    // Offscreen OpenGL framebuffer where libmpv draws zero-copy video frames
+    // Offscreen OpenGL framebuffer where libmpv draws zero-copy video frames (Glow backend)
     fbo: Option<glow::Framebuffer>,
     fbo_tex: Option<glow::Texture>,
     fbo_size: (i32, i32),
+
+    // Software fallback RGBA buffer + egui texture (Wgpu / WARP / legacy OpenGL fallback)
+    sw_texture: Option<egui::TextureHandle>,
+    sw_buffer: Vec<u8>,
+    sw_size: (usize, usize),
 
     pub now_playing: Option<NowPlaying>,
     pub snapshot: PlaybackSnapshot,
@@ -124,7 +130,7 @@ impl MpvPlayer {
         egui_ctx: egui::Context,
     ) -> Result<Self, MpvError> {
         let lib = MpvLib::load()?;
-        let handle = create_configured_mpv(&lib, true)?;
+        let handle = create_configured_mpv(&lib, MpvInitProfile::OpenGl)?;
 
         let mut gl_loader = Box::new(WinGlLoader::new()?);
         let api_type = CString::new("opengl").map_err(|_| MpvError::InvalidString)?;
@@ -176,6 +182,9 @@ impl MpvPlayer {
             fbo: None,
             fbo_tex: None,
             fbo_size: (0, 0),
+            sw_texture: None,
+            sw_buffer: Vec::new(),
+            sw_size: (0, 0),
             now_playing: None,
             snapshot: PlaybackSnapshot {
                 volume: 85.0,
@@ -184,15 +193,38 @@ impl MpvPlayer {
             last_prop_poll: Instant::now() - Duration::from_secs(1),
             is_sw_mode: false,
         };
-        player.ensure_fbo(gl, 640, 360);
+        if !player.ensure_fbo(gl, 640, 360) {
+            player.destroy_gl(gl);
+            return Err(MpvError::MpvCode {
+                code: -1,
+                message: "OpenGL framebuffer initialization failed".into(),
+            });
+        }
         Ok(player)
+    }
+
+    /// Creates a UI-ready software-rendered `MpvPlayer` (with real audio output) for
+    /// `eframe::Renderer::Wgpu`, Microsoft WARP, or legacy GPUs where OpenGL FBO init fails.
+    pub fn new_software_ui(egui_ctx: egui::Context) -> Result<Self, MpvError> {
+        let lib = MpvLib::load()?;
+        let handle = create_configured_mpv(&lib, MpvInitProfile::SoftwareUi)?;
+        Self::finish_software_init(lib, handle, Some(egui_ctx), 85.0, false)
     }
 
     /// Creates a headless software-rendered `MpvPlayer` for automated unit/integration tests.
     pub fn new_software() -> Result<Self, MpvError> {
         let lib = MpvLib::load()?;
-        let handle = create_configured_mpv(&lib, false)?;
+        let handle = create_configured_mpv(&lib, MpvInitProfile::SoftwareHeadless)?;
+        Self::finish_software_init(lib, handle, None, 0.0, true)
+    }
 
+    fn finish_software_init(
+        lib: MpvLib,
+        handle: *mut MpvHandle,
+        egui_ctx: Option<egui::Context>,
+        volume: f64,
+        muted: bool,
+    ) -> Result<Self, MpvError> {
         let api_type = CString::new("sw").map_err(|_| MpvError::InvalidString)?;
         let params = [
             MpvRenderParam {
@@ -214,7 +246,7 @@ impl MpvPlayer {
 
         let mut repaint_state = Box::new(RepaintState {
             needs_render: AtomicBool::new(false),
-            egui_ctx: None,
+            egui_ctx,
         });
         unsafe {
             (lib.render_context_set_update_callback)(
@@ -233,15 +265,22 @@ impl MpvPlayer {
             fbo: None,
             fbo_tex: None,
             fbo_size: (0, 0),
+            sw_texture: None,
+            sw_buffer: Vec::new(),
+            sw_size: (0, 0),
             now_playing: None,
             snapshot: PlaybackSnapshot {
-                volume: 0.0,
-                muted: true,
+                volume,
+                muted,
                 ..Default::default()
             },
             last_prop_poll: Instant::now() - Duration::from_secs(1),
             is_sw_mode: true,
         })
+    }
+
+    pub fn is_software_mode(&self) -> bool {
+        self.is_sw_mode
     }
 
     /// Applies network options (User-Agent, proxy, TLS) to libmpv so stream playback matches API fixes.
@@ -584,6 +623,129 @@ impl MpvPlayer {
         }
     }
 
+    /// Renders any pending video frame into an `egui::TextureHandle` when running in
+    /// software compatibility mode (e.g. `wgpu` / WARP / legacy GPU fallback).
+    pub fn render_to_egui_texture(&mut self, ctx: &egui::Context, target_w: i32, target_h: i32) {
+        if !self.is_sw_mode || self.render_ctx.is_null() || !self.snapshot.is_active {
+            return;
+        }
+
+        // Cap software render size to 1280x720 (and native video size when smaller) so older CPUs
+        // like 2nd-gen Core i3 keep smooth framerates without wasted software upscaling.
+        let mut max_w = target_w.clamp(64, 1280);
+        let mut max_h = target_h.clamp(64, 720);
+        if self.snapshot.video_w > 0 && self.snapshot.video_h > 0 {
+            max_w = max_w.min(self.snapshot.video_w.max(64));
+            max_h = max_h.min(self.snapshot.video_h.max(64));
+            let vid_aspect = (self.snapshot.video_w as f32) / (self.snapshot.video_h as f32);
+            let box_aspect = (max_w as f32) / (max_h as f32);
+            if box_aspect > vid_aspect {
+                max_w = ((max_h as f32) * vid_aspect).round() as i32;
+            } else {
+                max_h = ((max_w as f32) / vid_aspect).round() as i32;
+            }
+        }
+        // Align to even dimensions for clean YUV->RGB conversion
+        let w = (max_w.max(64) & !1) as usize;
+        let h = (max_h.max(64) & !1) as usize;
+        let resized = self.sw_size != (w, h);
+
+        let dirty = self.repaint_state.needs_render.swap(false, Ordering::AcqRel);
+        if !dirty && !resized {
+            return;
+        }
+
+        let flags = unsafe { (self.lib.render_context_update)(self.render_ctx) };
+        if (flags & MPV_RENDER_UPDATE_FRAME) == 0 && !resized {
+            return;
+        }
+
+        let stride = w * 4;
+        let needed = stride * h;
+        if self.sw_buffer.len() != needed {
+            self.sw_buffer.resize(needed, 0);
+        }
+        self.sw_size = (w, h);
+
+        let mut size: [c_int; 2] = [w as c_int, h as c_int];
+        let Ok(format) = CString::new("rgba") else {
+            return;
+        };
+        let mut stride_param: usize = stride;
+
+        let params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_SIZE,
+                data: size.as_mut_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_FORMAT,
+                data: format.as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_STRIDE,
+                data: (&mut stride_param as *mut usize) as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_POINTER,
+                data: self.sw_buffer.as_mut_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+
+        let rc = unsafe { (self.lib.render_context_render)(self.render_ctx, params.as_ptr()) };
+        if rc >= 0 {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &self.sw_buffer);
+            match &mut self.sw_texture {
+                Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.sw_texture = Some(ctx.load_texture(
+                        "mpv_sw_video_frame",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            if self.snapshot.file_loaded {
+                self.snapshot.frames_rendered += 1;
+            }
+        }
+    }
+
+    pub fn sw_texture(&self) -> Option<&egui::TextureHandle> {
+        self.sw_texture.as_ref()
+    }
+
+    /// Computes frame luminance stats from the last rendered software buffer (for smoke tests in Wgpu/SW mode).
+    pub fn inspect_sw_pixels(&self, save_png: Option<&Path>) -> Option<FrameStats> {
+        let (w, h) = self.sw_size;
+        if w == 0 || h == 0 || self.sw_buffer.len() < w * h * 4 {
+            return None;
+        }
+        if let Some(path) = save_png {
+            if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, self.sw_buffer.clone()) {
+                let _ = img.save(path);
+            }
+        }
+        Some(compute_frame_stats(&self.sw_buffer, w as u32, h as u32))
+    }
+
+    /// Computes frame luminance stats from either the OpenGL FBO or the software render buffer.
+    pub fn inspect_video_pixels(
+        &self,
+        gl: Option<&glow::Context>,
+        save_png: Option<&Path>,
+    ) -> Option<FrameStats> {
+        if self.is_sw_mode {
+            self.inspect_sw_pixels(save_png)
+        } else {
+            gl.and_then(|g| self.inspect_fbo_pixels(g, save_png))
+        }
+    }
+
     pub fn fbo_handle(&self) -> Option<(glow::Framebuffer, i32, i32)> {
         self.fbo.map(|f| (f, self.fbo_size.0, self.fbo_size.1))
     }
@@ -712,7 +874,10 @@ impl MpvPlayer {
                 gl.delete_texture(old_tex);
             }
 
-            let tex = gl.create_texture().expect("create GL video texture");
+            let Ok(tex) = gl.create_texture() else {
+                tracing::error!("Failed to create OpenGL video texture");
+                return false;
+            };
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -747,7 +912,11 @@ impl MpvPlayer {
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
 
-            let fbo = gl.create_framebuffer().expect("create GL video FBO");
+            let Ok(fbo) = gl.create_framebuffer() else {
+                tracing::error!("Failed to create OpenGL video FBO");
+                gl.delete_texture(tex);
+                return false;
+            };
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
@@ -756,6 +925,14 @@ impl MpvPlayer {
                 Some(tex),
                 0,
             );
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                tracing::error!("OpenGL video FBO incomplete: 0x{status:X}");
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+                return false;
+            }
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -781,7 +958,14 @@ impl Drop for MpvPlayer {
     }
 }
 
-fn create_configured_mpv(lib: &MpvLib, opengl: bool) -> Result<*mut MpvHandle, MpvError> {
+#[derive(Clone, Copy)]
+enum MpvInitProfile {
+    OpenGl,
+    SoftwareUi,
+    SoftwareHeadless,
+}
+
+fn create_configured_mpv(lib: &MpvLib, profile: MpvInitProfile) -> Result<*mut MpvHandle, MpvError> {
     let handle = unsafe { (lib.create)() };
     if handle.is_null() {
         return Err(MpvError::MpvCode {
@@ -790,8 +974,8 @@ fn create_configured_mpv(lib: &MpvLib, opengl: bool) -> Result<*mut MpvHandle, M
         });
     }
 
-    let opts: &[(&str, &str)] = if opengl {
-        &[
+    let opts: &[(&str, &str)] = match profile {
+        MpvInitProfile::OpenGl => &[
             ("vo", "libmpv"),
             ("hwdec", "auto-safe"),
             ("keep-open", "yes"),
@@ -806,9 +990,24 @@ fn create_configured_mpv(lib: &MpvLib, opengl: bool) -> Result<*mut MpvHandle, M
             ),
             ("volume", "85"),
             ("terminal", "no"),
-        ]
-    } else {
-        &[
+        ],
+        MpvInitProfile::SoftwareUi => &[
+            ("vo", "libmpv"),
+            ("hwdec", "no"),
+            ("keep-open", "yes"),
+            ("idle", "yes"),
+            ("cache", "yes"),
+            ("demuxer-max-bytes", "64MiB"),
+            ("network-timeout", "15"),
+            ("user-agent", "VLC/3.0.21 LibVLC/3.0.21"),
+            (
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            ),
+            ("volume", "85"),
+            ("terminal", "no"),
+        ],
+        MpvInitProfile::SoftwareHeadless => &[
             ("vo", "libmpv"),
             ("ao", "null"),
             ("hwdec", "no"),
@@ -818,7 +1017,7 @@ fn create_configured_mpv(lib: &MpvLib, opengl: bool) -> Result<*mut MpvHandle, M
             ("network-timeout", "15"),
             ("user-agent", "VLC/3.0.21 LibVLC/3.0.21"),
             ("terminal", "no"),
-        ]
+        ],
     };
 
     for (k, v) in opts {

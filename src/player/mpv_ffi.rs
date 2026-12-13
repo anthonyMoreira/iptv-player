@@ -138,21 +138,39 @@ pub struct MpvLib {
 
 impl MpvLib {
     pub fn load() -> Result<Self, MpvError> {
+        // Ensure a Vulkan 1.1+ compatible vulkan-1.dll is available before loading libmpv-2.dll
+        // (older Windows systems may lack vulkan-1.dll or ship a Vulkan 1.0 loader missing
+        // vkGetPhysicalDeviceProperties2).
+        let vk_status = crate::platform::ensure_vulkan_loader_compat();
+
         let candidates = candidate_dll_paths();
+        let mut existing_err: Option<String> = None;
         let mut last_err = String::new();
         let mut loaded = None;
         for path in candidates {
-            match unsafe { Library::new(&path) } {
+            let exists_on_disk = path.is_file();
+            match load_library_with_deps(&path) {
                 Ok(lib) => {
+                    tracing::info!("Loaded libmpv from {}", path.display());
                     loaded = Some(lib);
                     break;
                 }
                 Err(e) => {
-                    last_err = format!("{}: {e}", path.display());
+                    let msg = format!("{}: {e}", path.display());
+                    if exists_on_disk && existing_err.is_none() {
+                        existing_err = Some(msg.clone());
+                    }
+                    last_err = msg;
                 }
             }
         }
-        let lib = loaded.ok_or(MpvError::LoadLibrary(last_err))?;
+        let lib = loaded.ok_or_else(|| {
+            let mut detail = existing_err.unwrap_or(last_err);
+            if let crate::platform::VulkanLoaderStatus::MissingOrOutdated { reason } = vk_status {
+                detail.push_str(&format!(" | Vulkan: {reason}"));
+            }
+            MpvError::LoadLibrary(detail)
+        })?;
 
         unsafe {
             let create: FnCreate = *lib
@@ -292,15 +310,40 @@ impl MpvLib {
     }
 }
 
+#[cfg(windows)]
+fn load_library_with_deps(path: &std::path::Path) -> Result<Library, libloading::Error> {
+    use libloading::os::windows::Library as WinLibrary;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    if path.is_absolute() {
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        unsafe { WinLibrary::load_with_flags(path, flags) }.map(Library::from)
+    } else {
+        unsafe { Library::new(path) }
+    }
+}
+
+#[cfg(not(windows))]
+fn load_library_with_deps(path: &std::path::Path) -> Result<Library, libloading::Error> {
+    unsafe { Library::new(path) }
+}
+
 fn candidate_dll_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             paths.push(dir.join("libmpv-2.dll"));
             paths.push(dir.join("mpv-2.dll"));
-            // Also check workspace root when running from target/debug or target/release
-            if let Some(parent2) = dir.parent().and_then(|p| p.parent()) {
-                paths.push(parent2.join("libmpv-2.dll"));
+            // Also check workspace root when running from target/debug, target/release, or target/debug/deps
+            let mut ancestor = dir.parent();
+            for _ in 0..3 {
+                if let Some(a) = ancestor {
+                    paths.push(a.join("libmpv-2.dll"));
+                    ancestor = a.parent();
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -385,4 +428,26 @@ pub unsafe extern "C" fn wgl_proc_address_trampoline(
     }
     let loader = &*(ctx as *const WinGlLoader);
     loader.resolve(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_libmpv_with_vulkan_compat_shim() {
+        // Only run when libmpv-2.dll has been fetched into the workspace or exe dir
+        let has_dll = candidate_dll_paths().iter().any(|p| p.is_file());
+        if !has_dll {
+            return;
+        }
+        let lib = MpvLib::load().expect("libmpv-2.dll should load cleanly with Vulkan compat shim");
+        unsafe {
+            let handle = (lib.create)();
+            assert!(!handle.is_null(), "mpv_create must return a valid handle");
+            let rc = (lib.initialize)(handle);
+            assert!(rc >= 0, "mpv_initialize failed with code {rc}");
+            (lib.terminate_destroy)(handle);
+        }
+    }
 }

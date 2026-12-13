@@ -224,6 +224,7 @@ where
 
     if release.asset_name.to_lowercase().ends_with(".zip") {
         let exe_path = extract_exe_from_zip(&download_path, staging_dir)?;
+        let _ = extract_compat_vulkan_from_zip(&download_path, staging_dir);
         let _ = std::fs::remove_file(&download_path);
         Ok(exe_path)
     } else {
@@ -269,8 +270,63 @@ pub fn extract_exe_from_zip(zip_path: &Path, out_dir: &Path) -> Result<PathBuf, 
     Ok(out_exe)
 }
 
-/// Atomically replaces the currently running executable on Windows using `self_replace`.
+/// Optionally extracts `compat/vulkan-1.dll` from a release ZIP archive when present.
+fn extract_compat_vulkan_from_zip(
+    zip_path: &Path,
+    out_dir: &Path,
+) -> Result<Option<PathBuf>, UpdateError> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| UpdateError::Zip(e.to_string()))?;
+
+    let mut chosen_index = None;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| UpdateError::Zip(e.to_string()))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let lower = entry.name().replace('\\', "/").to_lowercase();
+        if lower.ends_with("compat/vulkan-1.dll") || lower.ends_with("/vulkan-1.dll") || lower == "vulkan-1.dll" {
+            chosen_index = Some(i);
+            break;
+        }
+    }
+
+    let Some(idx) = chosen_index else {
+        return Ok(None);
+    };
+
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| UpdateError::Zip(e.to_string()))?;
+    let compat_out_dir = out_dir.join("compat");
+    std::fs::create_dir_all(&compat_out_dir)?;
+    let out_vk = compat_out_dir.join("vulkan-1.dll");
+    let mut out_file = std::fs::File::create(&out_vk)?;
+    std::io::copy(&mut entry, &mut out_file)?;
+    out_file.flush()?;
+    Ok(Some(out_vk))
+}
+
+/// Atomically replaces the currently running executable on Windows using `self_replace`,
+/// and copies any staged `compat/vulkan-1.dll` alongside it.
 pub fn apply_staged_update(new_exe: &Path) -> Result<(), UpdateError> {
+    if let (Some(stage_dir), Ok(cur_exe)) = (new_exe.parent(), std::env::current_exe()) {
+        let staged_vk = stage_dir.join("compat").join("vulkan-1.dll");
+        if staged_vk.is_file() {
+            if let Some(app_dir) = cur_exe.parent() {
+                let target_compat = app_dir.join("compat");
+                if std::fs::create_dir_all(&target_compat).is_ok() {
+                    let target_vk = target_compat.join("vulkan-1.dll");
+                    // Best-effort copy: ignore if already loaded and locked in memory
+                    let _ = std::fs::copy(&staged_vk, &target_vk);
+                }
+            }
+            let _ = std::fs::remove_file(&staged_vk);
+        }
+    }
     self_replace::self_replace(new_exe).map_err(|e| UpdateError::Replace(e.to_string()))?;
     let _ = std::fs::remove_file(new_exe);
     Ok(())
@@ -351,11 +407,17 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default();
             zw.start_file("iptv-player/iptv-player.exe", opts).unwrap();
             zw.write_all(b"MZ-FAKE-PE-BINARY").unwrap();
+            zw.start_file("iptv-player/compat/vulkan-1.dll", opts).unwrap();
+            zw.write_all(b"MZ-FAKE-VULKAN-DLL").unwrap();
             zw.finish().unwrap();
         }
 
         let extracted = extract_exe_from_zip(&zip_path, &dir).unwrap();
         assert_eq!(std::fs::read(&extracted).unwrap(), b"MZ-FAKE-PE-BINARY");
+        let extracted_vk = extract_compat_vulkan_from_zip(&zip_path, &dir)
+            .unwrap()
+            .expect("compat vulkan-1.dll should be extracted");
+        assert_eq!(std::fs::read(&extracted_vk).unwrap(), b"MZ-FAKE-VULKAN-DLL");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -45,9 +45,10 @@ jobs:
       - name: Package portable archive & checksums
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist/iptv-player -Force | Out-Null
+          New-Item -ItemType Directory -Path dist/iptv-player/compat -Force | Out-Null
           Copy-Item target/release/iptv-player.exe dist/iptv-player/iptv-player.exe
           Copy-Item libmpv-2.dll dist/iptv-player/libmpv-2.dll
+          Copy-Item compat/vulkan-1.dll dist/iptv-player/compat/vulkan-1.dll
           Compress-Archive -Path dist/iptv-player/* -DestinationPath dist/iptv-player-windows-x86_64.zip -Force
           Copy-Item target/release/iptv-player.exe dist/iptv-player-windows-x86_64.exe
           Get-FileHash `

@@ -87,13 +87,13 @@ pub fn show_player_panel(
         return action;
     };
 
-    // Blit our offscreen libmpv OpenGL FBO onto the viewport rect (preserving aspect ratio)
+    // Render video frame: zero-copy OpenGL FBO when on Glow, or software egui::TextureHandle fallback
     if mpv.snapshot.is_active {
-        if let Some((fbo, fbo_w, fbo_h)) = mpv.fbo_handle() {
-            let vid_w = mpv.snapshot.video_w;
-            let vid_h = mpv.snapshot.video_h;
-            let blit_rect = fit_aspect_rect(rect, vid_w, vid_h);
+        let vid_w = mpv.snapshot.video_w;
+        let vid_h = mpv.snapshot.video_h;
+        let blit_rect = fit_aspect_rect(rect, vid_w, vid_h);
 
+        if let Some((fbo, fbo_w, fbo_h)) = mpv.fbo_handle() {
             let cb = egui::PaintCallback {
                 rect: blit_rect,
                 callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
@@ -123,6 +123,13 @@ pub fn show_player_panel(
                 })),
             };
             ui.painter().add(cb);
+        } else if let Some(tex) = mpv.sw_texture() {
+            ui.painter().image(
+                tex.id(),
+                blit_rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
     } else {
         // Idle placeholder

@@ -176,13 +176,32 @@ impl IptvApp {
 
         let (player, mpv_init_error) = match &cc.gl {
             Some(gl) => match MpvPlayer::new_opengl(gl, cc.egui_ctx.clone()) {
-                Ok(p) => (Some(p), None),
+                Ok(p) => {
+                    tracing::info!("libmpv initialized in OpenGL GPU FBO mode");
+                    (Some(p), None)
+                }
+                Err(gl_err) => {
+                    tracing::warn!(
+                        "libmpv OpenGL init failed ({gl_err}); attempting software video fallback"
+                    );
+                    match MpvPlayer::new_software_ui(cc.egui_ctx.clone()) {
+                        Ok(p) => {
+                            tracing::info!(
+                                "libmpv initialized in software compatibility mode (after OpenGL fallback)"
+                            );
+                            (Some(p), None)
+                        }
+                        Err(sw_err) => (None, Some(format!("{gl_err} | fallback logiciel: {sw_err}"))),
+                    }
+                }
+            },
+            None => match MpvPlayer::new_software_ui(cc.egui_ctx.clone()) {
+                Ok(p) => {
+                    tracing::info!("libmpv initialized in software compatibility mode (wgpu/WARP UI)");
+                    (Some(p), None)
+                }
                 Err(e) => (None, Some(e.to_string())),
             },
-            None => (
-                None,
-                Some("eframe OpenGL (glow) context is not available.".to_string()),
-            ),
         };
 
         let (bg_tx, bg_rx) = mpsc::channel();
@@ -1186,8 +1205,10 @@ impl IptvApp {
                             && (snap.time_pos - s.temp_time_start >= 0.8 || elapsed > Duration::from_secs(6))
                         {
                             let dump = s.fbo_dump_path("fbo_live1.png");
-                            let stats = gl
-                                .and_then(|g| self.player.as_ref()?.inspect_fbo_pixels(g, Some(&dump)));
+                            let stats = self
+                                .player
+                                .as_ref()
+                                .and_then(|p| p.inspect_video_pixels(gl, Some(&dump)));
                             let non_black = stats
                                 .as_ref()
                                 .map(|st| st.mean_luma > 5.0 && st.std_dev_luma > 4.0)
@@ -1380,8 +1401,10 @@ impl IptvApp {
             SmokeStage::WaitVodInitial => {
                 if let Some(snap) = self.player.as_ref().map(|p| p.snapshot.clone()) {
                     if snap.file_loaded && snap.video_w > 0 && snap.frames_rendered >= 15 {
-                        let before_stats =
-                            gl.and_then(|g| self.player.as_ref()?.inspect_fbo_pixels(g, None));
+                        let before_stats = self
+                            .player
+                            .as_ref()
+                            .and_then(|p| p.inspect_video_pixels(gl, None));
                         let s = self.smoke.as_mut().unwrap();
                         s.temp_time_start = snap.time_pos;
                         s.temp_hash_before = before_stats.map(|b| b.hash).unwrap_or(0);
@@ -1407,8 +1430,10 @@ impl IptvApp {
                     if snap.time_pos >= 25.0 && elapsed >= Duration::from_millis(2200) {
                         let s = self.smoke.as_mut().unwrap();
                         let dump = s.fbo_dump_path("fbo_vod_seeked.png");
-                        let after =
-                            gl.and_then(|g| self.player.as_ref()?.inspect_fbo_pixels(g, Some(&dump)));
+                        let after = self
+                            .player
+                            .as_ref()
+                            .and_then(|p| p.inspect_video_pixels(gl, Some(&dump)));
                         let after_hash = after.as_ref().map(|a| a.hash).unwrap_or(0);
                         let non_black = after
                             .as_ref()
@@ -1501,9 +1526,10 @@ impl IptvApp {
                         } else if elapsed >= Duration::from_millis(2500) {
                             let s = self.smoke.as_mut().unwrap();
                             let dump = s.fbo_dump_path("fbo_series_ep.png");
-                            let stats = gl.and_then(|g| {
-                                self.player.as_ref()?.inspect_fbo_pixels(g, Some(&dump))
-                            });
+                            let stats = self
+                                .player
+                                .as_ref()
+                                .and_then(|p| p.inspect_video_pixels(gl, Some(&dump)));
                             let non_black = stats
                                 .as_ref()
                                 .map(|st| st.mean_luma > 3.0 && st.std_dev_luma > 3.0)
@@ -1564,8 +1590,10 @@ impl eframe::App for IptvApp {
 
         if let Some(mpv) = &mut self.player {
             mpv.poll_events();
-            if let Some(gl) = frame.gl() {
-                let (w, h) = self.hud.last_viewport_px;
+            let (w, h) = self.hud.last_viewport_px;
+            if mpv.is_software_mode() {
+                mpv.render_to_egui_texture(ctx, w, h);
+            } else if let Some(gl) = frame.gl() {
                 mpv.render_to_fbo(gl, w, h);
             }
             if mpv.snapshot.is_active {

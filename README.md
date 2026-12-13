@@ -7,7 +7,8 @@
 - **Interface 100 % Rust en français** : thème sombre obsidienne, vue scindée (liste latérale masquable + lecteur intégré) et mode plein écran (`F` ou double-clic).
 - **Connexion simplifiée** : collez directement une URL `get.php?username=...&password=...` (extraction automatique de l'hôte, du port et des identifiants) ou saisissez vos identifiants manuellement.
 - **Catalogue complet & recherche instantanée** : TV en direct (MPEG-TS `.ts`), Films VOD (`.mkv`/`.mp4`), Séries (saisons et épisodes) et Favoris, mis en cache localement dans **SQLite + FTS5** pour filtrer et rechercher plus de 55 000 titres en quelques millisecondes.
-- **Moteur `libmpv` zéro-copie GPU** : rendu OpenGL dans un FBO hors-écran avec contrôles HUD translucides superposés, sélection des pistes **Audio** et **Sous-titres**, gestion des redirections HTTP 302 et arrêt propre du flux précédent pour respecter `max_connections = 1`.
+- **Moteur `libmpv` zéro-copie GPU + repli universel** : rendu OpenGL dans un FBO hors-écran avec contrôles HUD translucides superposés, sélection automatique du GPU dédié (NVIDIA Optimus / AMD Switchable Graphics), repli automatique vers `wgpu`/WARP + rendu vidéo logiciel avec audio complet sur les PC anciens (Intel HD 3000, VM, Bureau à distance), et chargeur Vulkan de compatibilité (`compat/vulkan-1.dll`) intégré.
+- **Sélection des pistes & streaming robuste** : pistes **Audio** et **Sous-titres**, gestion des redirections HTTP 302 et arrêt propre du flux précédent pour respecter `max_connections = 1`.
 - **Vignettes paresseuses & multilingue** : chargement asynchrone des logos de chaînes et affiches avec cache disque local + LRU GPU, et support complet des titres en français, cyrillique et **arabe RTL** (mise en forme contextuelle + `unicode-bidi`).
 - **Sécurité** : les mots de passe sont enregistrés dans le **Gestionnaire d'identification Windows** (via la crate `keyring`), jamais en clair sur disque.
 - **Mise à jour automatique** : vérification sur **GitHub Releases** (`anthonyMoreira/iptv-player`), barre de progression en temps réel et remplacement à chaud de l'exécutable Windows (`self-replace`).
@@ -22,7 +23,14 @@
 3. Ouvrez **Lecteur IPTV d'Anthony** et collez votre lien Xtream Codes (`get.php?...`).
 
 ### Archive portable
-Téléchargez **`iptv-player-windows-x86_64.zip`** depuis [Releases](https://github.com/anthonyMoreira/iptv-player/releases), extrayez `iptv-player.exe` et `libmpv-2.dll` dans un même dossier, puis lancez `iptv-player.exe`.
+Téléchargez **`iptv-player-windows-x86_64.zip`** depuis [Releases](https://github.com/anthonyMoreira/iptv-player/releases), extrayez `iptv-player.exe`, `libmpv-2.dll` et `compat\vulkan-1.dll` dans un même dossier, puis lancez `iptv-player.exe`.
+
+### Options de compatibilité graphique (ligne de commande)
+Par défaut, l'application sélectionne automatiquement le meilleur moteur graphique disponible (OpenGL GPU → `wgpu` DX12/Vulkan → logiciel Windows WARP). Vous pouvez forcer un mode précis :
+- `--renderer auto` (par défaut)
+- `--renderer glow` (OpenGL GPU)
+- `--renderer wgpu` (DirectX 12 / Vulkan / repli WARP)
+- `--renderer software` (rendu logiciel Windows WARP + `libmpv` logiciel)
 
 ---
 

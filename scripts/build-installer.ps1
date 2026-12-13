@@ -20,8 +20,8 @@ try {
     }
     Write-Host "Building installer for Lecteur IPTV d'Anthony v$version..."
 
-    # 2. Ensure libmpv-2.dll exists
-    if (-not (Test-Path (Join-Path $repoRoot "libmpv-2.dll"))) {
+    # 2. Ensure libmpv-2.dll and compat\vulkan-1.dll exist
+    if (-not (Test-Path (Join-Path $repoRoot "libmpv-2.dll")) -or -not (Test-Path (Join-Path $repoRoot "compat\vulkan-1.dll"))) {
         & (Join-Path $PSScriptRoot "fetch-libmpv.ps1")
         if ($LASTEXITCODE -ne 0) { throw "fetch-libmpv.ps1 failed" }
     }

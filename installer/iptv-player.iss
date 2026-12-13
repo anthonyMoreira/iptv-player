@@ -67,6 +67,7 @@ Type: files; Name: "{autodesktop}\Lecteur IPTV.lnk"
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\compat\vulkan-1.dll"; DestDir: "{app}\compat"; Flags: ignoreversion
 Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
