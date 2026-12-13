@@ -2,7 +2,7 @@
 ; Bundles iptv-player.exe (static CRT, zero VCRuntime dependency) + libmpv-2.dll
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 
 #define MyAppName "Lecteur IPTV d'Anthony"
