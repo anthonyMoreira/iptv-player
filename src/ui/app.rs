@@ -131,6 +131,8 @@ pub struct IptvApp {
     selected_category: Option<String>,
     category_filter: String,
     search_query: String,
+    search_input_id: Option<egui::Id>,
+    focus_search_requested: bool,
     entries: Vec<CatalogEntry>,
     currently_playing_item: Option<(CatalogKind, i64)>,
 
@@ -231,6 +233,8 @@ impl IptvApp {
             selected_category: None,
             category_filter: String::new(),
             search_query: String::new(),
+            search_input_id: None,
+            focus_search_requested: false,
             entries: Vec::new(),
             currently_playing_item: None,
             series_view: None,
@@ -1016,7 +1020,21 @@ impl IptvApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.creds.is_none() || ctx.wants_keyboard_input() {
+        if self.creds.is_none() {
+            return;
+        }
+
+        // Ctrl+F focuses the global catalog search bar even when another widget has focus
+        if !self.is_fullscreen && !self.diagnostics.open && !self.show_update_window {
+            let ctrl_f = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
+            if ctrl_f {
+                self.sidebar_visible = true;
+                self.focus_search_requested = true;
+                return;
+            }
+        }
+
+        if ctx.wants_keyboard_input() {
             return;
         }
         let mut toggle_pause = false;
@@ -1027,28 +1045,29 @@ impl IptvApp {
         let mut zap_delta = 0isize;
 
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
+            let no_mods = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+            if no_mods && i.key_pressed(egui::Key::Space) {
                 toggle_pause = true;
             }
-            if i.key_pressed(egui::Key::F) {
+            if no_mods && i.key_pressed(egui::Key::F) {
                 toggle_full = true;
             }
             if i.key_pressed(egui::Key::Escape) && self.is_fullscreen {
                 exit_full = true;
             }
-            if i.key_pressed(egui::Key::M) {
+            if no_mods && i.key_pressed(egui::Key::M) {
                 toggle_mute = true;
             }
-            if i.key_pressed(egui::Key::ArrowRight) {
+            if no_mods && i.key_pressed(egui::Key::ArrowRight) {
                 seek_delta = 10.0;
             }
-            if i.key_pressed(egui::Key::ArrowLeft) {
+            if no_mods && i.key_pressed(egui::Key::ArrowLeft) {
                 seek_delta = -10.0;
             }
-            if i.key_pressed(egui::Key::PageUp) {
+            if no_mods && i.key_pressed(egui::Key::PageUp) {
                 zap_delta = -1;
             }
-            if i.key_pressed(egui::Key::PageDown) {
+            if no_mods && i.key_pressed(egui::Key::PageDown) {
                 zap_delta = 1;
             }
         });
@@ -1632,143 +1651,395 @@ impl eframe::App for IptvApp {
             return;
         }
 
-        // Top navigation & search bar (hidden in fullscreen)
+        // Top navigation & prominent search bar (two-row layout to prevent overlap; hidden in fullscreen)
         if !self.is_fullscreen {
+            let top_panel_frame = Frame::new()
+                .fill(Color32::from_rgb(13, 16, 23))
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 6,
+                    bottom: 8,
+                });
             egui::TopBottomPanel::top("top_nav")
-                .exact_height(46.0)
+                .frame(top_panel_frame)
                 .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.label(
-                            RichText::new("Lecteur IPTV d'Anthony")
-                                .size(15.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.separator();
+                    // Row 1: Brand title, navigation tabs, compact subscription badge & action buttons
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
 
-                        let tabs = [
-                            (NavTab::Live, format!("TV en direct ({})", self.counts.live)),
-                            (NavTab::Vod, format!("Films ({})", self.counts.vod)),
-                            (NavTab::Series, format!("Séries ({})", self.counts.series)),
-                            (NavTab::Favorites, format!("★ Favoris ({})", self.counts.favorites)),
-                        ];
-                        for (tab, label) in tabs {
-                            if ui.selectable_label(self.active_tab == tab, label).clicked() {
-                                self.active_tab = tab;
-                                self.selected_category = None;
-                                self.category_filter.clear();
-                                self.series_view = None;
-                                self.reload_browser_data();
+                            ui.label(
+                                RichText::new("Lecteur IPTV d'Anthony")
+                                    .size(15.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.separator();
+
+                            let tabs = [
+                                (NavTab::Live, format!("TV en direct ({})", self.counts.live)),
+                                (NavTab::Vod, format!("Films ({})", self.counts.vod)),
+                                (NavTab::Series, format!("Séries ({})", self.counts.series)),
+                                (
+                                    NavTab::Favorites,
+                                    format!("★ Favoris ({})", self.counts.favorites),
+                                ),
+                            ];
+                            for (tab, label) in tabs {
+                                if ui.selectable_label(self.active_tab == tab, label).clicked() {
+                                    self.active_tab = tab;
+                                    self.selected_category = None;
+                                    self.category_filter.clear();
+                                    self.series_view = None;
+                                    self.reload_browser_data();
+                                }
                             }
-                        }
 
-                        ui.separator();
-                        let search_resp = crate::ui::text_menu::text_edit_with_context_menu(
-                            ui,
-                            &mut self.search_query,
-                            false,
-                            |edit| {
-                                edit.desired_width(185.0)
-                                    .hint_text("Rechercher (55 000+ titres)...")
-                            },
-                        );
-                        if search_resp.changed() {
-                            self.reload_entries();
-                        }
-                        if !self.search_query.is_empty() && ui.small_button("✕").clicked() {
-                            self.search_query.clear();
-                            self.reload_entries();
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (upd_label, upd_highlight) = match &self.update_state {
-                                UpdateUiState::Available(r) => (format!("↑ {}", r.tag_name), true),
-                                UpdateUiState::ReadyToRestart { .. } => ("↻ Redémarrer".into(), true),
-                                UpdateUiState::Downloading { .. } => ("↓ MAJ...".into(), true),
-                                _ => (format!("v{CURRENT_VERSION}"), false),
-                            };
-                            let upd_btn = if upd_highlight {
-                                egui::Button::new(RichText::new(upd_label).color(Color32::WHITE).strong())
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (upd_label, upd_highlight) = match &self.update_state {
+                                    UpdateUiState::Available(r) => {
+                                        (format!("↑ {}", r.tag_name), true)
+                                    }
+                                    UpdateUiState::ReadyToRestart { .. } => {
+                                        ("↻ Redémarrer".into(), true)
+                                    }
+                                    UpdateUiState::Downloading { .. } => {
+                                        ("↓ MAJ...".into(), true)
+                                    }
+                                    _ => (format!("v{CURRENT_VERSION}"), false),
+                                };
+                                let upd_btn = if upd_highlight {
+                                    egui::Button::new(
+                                        RichText::new(upd_label).color(Color32::WHITE).strong(),
+                                    )
                                     .fill(Color32::from_rgb(37, 99, 235))
-                            } else {
-                                egui::Button::new(
-                                    RichText::new(upd_label)
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                )
-                            };
-                            if ui
-                                .add(upd_btn)
-                                .on_hover_text("Vérifier les mises à jour GitHub")
-                                .clicked()
-                            {
-                                if matches!(self.update_state, UpdateUiState::Idle | UpdateUiState::UpToDate { .. }) {
-                                    self.start_update_check(ctx, true);
                                 } else {
-                                    self.show_update_window = true;
-                                }
-                            }
-
-                            if ui.button("Changer de compte").clicked() {
-                                if let Some(mpv) = &mut self.player {
-                                    mpv.stop();
-                                }
-                                if let Some(acc) = &self.account {
-                                    if !self.is_ephemeral_db {
-                                        let _ = credentials::delete_password(&acc.account_key());
+                                    egui::Button::new(
+                                        RichText::new(upd_label)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    )
+                                };
+                                if ui
+                                    .add(upd_btn)
+                                    .on_hover_text("Vérifier les mises à jour GitHub")
+                                    .clicked()
+                                {
+                                    if matches!(
+                                        self.update_state,
+                                        UpdateUiState::Idle | UpdateUiState::UpToDate { .. }
+                                    ) {
+                                        self.start_update_check(ctx, true);
+                                    } else {
+                                        self.show_update_window = true;
                                     }
                                 }
-                                let _ = self.db.clear_account_and_catalog();
-                                self.creds = None;
-                                self.account = None;
-                                self.connection_options = XtreamConnectionOptions::default();
-                                if let Some(mpv) = &mut self.player {
-                                    mpv.apply_network_options(&self.connection_options);
-                                }
-                                self.entries.clear();
-                                self.categories.clear();
-                                self.series_view = None;
-                                self.currently_playing_item = None;
-                                return;
-                            }
 
-                            let syncing = self.sync_status.is_some();
-                            if ui
-                                .add_enabled(!syncing, egui::Button::new("↻ Synchroniser"))
-                                .clicked()
+                                if ui.button("Changer de compte").clicked() {
+                                    if let Some(mpv) = &mut self.player {
+                                        mpv.stop();
+                                    }
+                                    if let Some(acc) = &self.account {
+                                        if !self.is_ephemeral_db {
+                                            let _ =
+                                                credentials::delete_password(&acc.account_key());
+                                        }
+                                    }
+                                    let _ = self.db.clear_account_and_catalog();
+                                    self.creds = None;
+                                    self.account = None;
+                                    self.connection_options = XtreamConnectionOptions::default();
+                                    if let Some(mpv) = &mut self.player {
+                                        mpv.apply_network_options(&self.connection_options);
+                                    }
+                                    self.entries.clear();
+                                    self.categories.clear();
+                                    self.series_view = None;
+                                    self.currently_playing_item = None;
+                                    return;
+                                }
+
+                                let syncing = self.sync_status.is_some();
+                                if ui
+                                    .add_enabled(!syncing, egui::Button::new("↻ Synchroniser"))
+                                    .clicked()
+                                {
+                                    self.start_catalog_sync(ctx);
+                                }
+
+                                if let Some(acc) = &self.account {
+                                    let (exp_short, exp_full) = acc
+                                        .exp_date
+                                        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+                                        .map(|dt| {
+                                            (
+                                                dt.format("%d/%m/%y").to_string(),
+                                                dt.format("%d/%m/%Y").to_string(),
+                                            )
+                                        })
+                                        .unwrap_or_else(|| ("N/A".to_string(), "N/A".to_string()));
+                                    let conns = acc.max_connections.unwrap_or(1);
+                                    let is_active = acc.status.eq_ignore_ascii_case("Active");
+                                    let status_fr = if is_active {
+                                        "Actif"
+                                    } else {
+                                        acc.status.as_str()
+                                    };
+                                    let (pill_fill, pill_stroke, dot_color, text_color) =
+                                        if is_active {
+                                            (
+                                                Color32::from_rgb(15, 41, 34),
+                                                Color32::from_rgb(22, 163, 74),
+                                                Color32::from_rgb(34, 197, 94),
+                                                Color32::from_rgb(134, 239, 172),
+                                            )
+                                        } else {
+                                            (
+                                                Color32::from_rgb(44, 18, 22),
+                                                Color32::from_rgb(185, 28, 28),
+                                                Color32::from_rgb(248, 113, 113),
+                                                Color32::from_rgb(252, 165, 165),
+                                            )
+                                        };
+                                    let badge_resp = Frame::new()
+                                        .fill(pill_fill)
+                                        .stroke(Stroke::new(1.0_f32, pill_stroke))
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.with_layout(
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(6.0, 6.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        dot_rect.center(),
+                                                        3.0,
+                                                        dot_color,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{status_fr} · {exp_short}"
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(text_color),
+                                                    );
+                                                },
+                                            );
+                                        })
+                                        .response;
+                                    let tooltip = format!(
+                                        "Abonnement : {status_fr}\nExpiration : {exp_full}\nConnexions max : {conns}"
+                                    );
+                                    ui.interact(
+                                        badge_resp.rect,
+                                        ui.id().with("subscription_badge_hover"),
+                                        egui::Sense::hover(),
+                                    )
+                                    .on_hover_text(tooltip);
+                                }
+                            });
+                        },
+                    );
+
+                    // Subtle horizontal divider between navigation row and search row
+                    ui.add_space(5.0);
+                    let (sep_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(sep_rect, 0.0, Color32::from_rgb(28, 36, 52));
+                    ui.add_space(6.0);
+
+                    // Row 2: Dedicated high-visibility search bar (+ sync status on the right when active)
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 34.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let search_box_width = (ui.available_width() * 0.50)
+                                .clamp(360.0, 560.0)
+                                .min(ui.available_width());
+                            let search_focused = self
+                                .search_input_id
+                                .is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+                            let search_fill = if search_focused {
+                                Color32::from_rgb(32, 44, 66)
+                            } else {
+                                Color32::from_rgb(28, 38, 57)
+                            };
+                            let search_stroke = if search_focused {
+                                Stroke::new(2.0_f32, Color32::from_rgb(96, 165, 250))
+                            } else {
+                                Stroke::new(1.5_f32, Color32::from_rgb(59, 130, 246))
+                            };
+
+                            let mut clear_clicked = false;
+                            let search_frame_resp = Frame::new()
+                                .fill(search_fill)
+                                .stroke(search_stroke)
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2((search_box_width - 20.0).max(120.0), 22.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                                            // Crisp vector magnifying glass icon
+                                            let (icon_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(16.0, 16.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let icon_color = Color32::from_rgb(96, 165, 250);
+                                            let lens_center =
+                                                icon_rect.min + egui::vec2(6.5, 6.5);
+                                            ui.painter().circle_stroke(
+                                                lens_center,
+                                                4.5,
+                                                Stroke::new(1.6_f32, icon_color),
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    icon_rect.min + egui::vec2(10.0, 10.0),
+                                                    icon_rect.min + egui::vec2(14.2, 14.2),
+                                                ],
+                                                Stroke::new(1.8_f32, icon_color),
+                                            );
+
+                                            let trailing_w = if self.search_query.is_empty() {
+                                                52.0
+                                            } else {
+                                                28.0
+                                            };
+                                            let input_w =
+                                                (ui.available_width() - trailing_w).max(100.0);
+
+                                            let search_resp =
+                                                crate::ui::text_menu::text_edit_with_context_menu(
+                                                    ui,
+                                                    &mut self.search_query,
+                                                    false,
+                                                    |edit| {
+                                                        edit.frame(false)
+                                                            .desired_width(input_w)
+                                                            .font(egui::FontId::proportional(13.5))
+                                                            .text_color(Color32::WHITE)
+                                                            .hint_text(
+                                                                RichText::new(
+                                                                    "Rechercher une chaîne, un film ou une série (55 000+ titres)...",
+                                                                )
+                                                                .size(13.5)
+                                                                .color(Color32::from_rgb(
+                                                                    176, 190, 208,
+                                                                )),
+                                                            )
+                                                    },
+                                                );
+                                            self.search_input_id = Some(search_resp.id);
+                                            if self.focus_search_requested {
+                                                search_resp.request_focus();
+                                                self.focus_search_requested = false;
+                                            }
+                                            if search_resp.has_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                            {
+                                                search_resp.surrender_focus();
+                                            }
+                                            if search_resp.changed() {
+                                                if !self.search_query.is_empty() {
+                                                    self.sidebar_visible = true;
+                                                }
+                                                self.reload_entries();
+                                            }
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if !self.search_query.is_empty() {
+                                                        ui.spacing_mut().button_padding =
+                                                            egui::vec2(5.0, 2.0);
+                                                        let clear_btn = egui::Button::new(
+                                                            RichText::new("✕")
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(
+                                                                    203, 213, 225,
+                                                                )),
+                                                        )
+                                                        .fill(Color32::from_rgb(40, 52, 74))
+                                                        .corner_radius(4.0)
+                                                        .min_size(egui::vec2(22.0, 20.0));
+                                                        if ui
+                                                            .add(clear_btn)
+                                                            .on_hover_text("Effacer la recherche")
+                                                            .clicked()
+                                                        {
+                                                            clear_clicked = true;
+                                                            self.search_query.clear();
+                                                            self.reload_entries();
+                                                            search_resp.request_focus();
+                                                        }
+                                                    } else {
+                                                        Frame::new()
+                                                            .fill(Color32::from_rgb(15, 23, 42))
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                Color32::from_rgb(51, 65, 85),
+                                                            ))
+                                                            .corner_radius(4.0)
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                6, 2,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new("Ctrl+F")
+                                                                        .size(10.5)
+                                                                        .color(Color32::from_rgb(
+                                                                            148, 163, 184,
+                                                                        )),
+                                                                );
+                                                            });
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                })
+                                .response;
+
+                            if !clear_clicked
+                                && ui.input(|i| {
+                                    i.pointer.primary_clicked()
+                                        && i.pointer
+                                            .interact_pos()
+                                            .is_some_and(|p| search_frame_resp.rect.contains(p))
+                                })
                             {
-                                self.start_catalog_sync(ctx);
+                                if let Some(id) = self.search_input_id {
+                                    ctx.memory_mut(|m| m.request_focus(id));
+                                }
                             }
 
                             if let Some(status) = &self.sync_status {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new(status)
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(147, 197, 253)),
-                                );
-                            } else if let Some(acc) = &self.account {
-                                let exp = acc
-                                    .exp_date
-                                    .and_then(|ts| DateTime::from_timestamp(ts, 0))
-                                    .map(|dt| dt.format("%d/%m/%Y").to_string())
-                                    .unwrap_or_else(|| "N/A".to_string());
-                                let conns = acc.max_connections.unwrap_or(1);
-                                let status_fr = if acc.status.eq_ignore_ascii_case("Active") {
-                                    "Actif"
-                                } else {
-                                    acc.status.as_str()
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{status_fr} • exp. {exp} • {conns} conn."
-                                    ))
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(134, 239, 172)),
-                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(status)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(147, 197, 253)),
+                                    );
+                                    ui.spinner();
+                                });
                             }
-                        });
-                    });
+                        },
+                    );
                 });
         }
 
