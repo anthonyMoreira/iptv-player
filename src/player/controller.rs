@@ -244,6 +244,20 @@ impl MpvPlayer {
         })
     }
 
+    /// Applies network options (User-Agent, proxy, TLS) to libmpv so stream playback matches API fixes.
+    pub fn apply_network_options(&mut self, options: &crate::xtream::XtreamConnectionOptions) {
+        unsafe {
+            let _ = self
+                .lib
+                .set_property(self.handle, "user-agent", options.effective_user_agent());
+            let proxy = options.custom_proxy.as_deref().unwrap_or("");
+            let _ = self.lib.set_property(self.handle, "http-proxy", proxy);
+            if options.accept_invalid_certs {
+                let _ = self.lib.set_property(self.handle, "tls-verify", "no");
+            }
+        }
+    }
+
     /// Enforces `max_connections = 1` by explicitly stopping any active stream before loading the next.
     pub fn play(&mut self, url: &str, title: &str, is_live: bool) -> Result<(), MpvError> {
         if self.snapshot.is_active {

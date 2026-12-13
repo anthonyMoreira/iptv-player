@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use eframe::glow;
-use egui::{Align, Color32, Layout, RichText};
+use egui::{Align, Color32, Frame, Layout, RichText, ScrollArea, Stroke};
 use tokio::runtime::Runtime;
 
 use crate::player::MpvPlayer;
@@ -13,6 +13,10 @@ use crate::storage::{
     CatalogEntry, CatalogKind, CategoryRow, ThumbnailCache,
 };
 use crate::ui::browser::{show_browser_sidebar, BrowserAction};
+use crate::ui::diagnostics_wizard::{
+    copy_text_to_clipboard, show_diagnostics_wizard, DiagnosticsWizardAction,
+    DiagnosticsWizardState,
+};
 use crate::ui::fonts::configure_fonts_and_theme;
 use crate::ui::login::{show_login_view, LoginAction, LoginFormState};
 use crate::ui::player_panel::{show_player_panel, HudState, PlayerAction};
@@ -22,8 +26,9 @@ use crate::updater::{
     self, ReleaseInfo, UpdateCheckOutcome, CURRENT_VERSION, REPO_NAME, REPO_OWNER,
 };
 use crate::xtream::{
-    AuthResponse, Category, LiveStream, SeriesInfoResponse, SeriesItem, VodStream, XtreamClient,
-    XtreamCredentials,
+    diagnostics as net_diag, AuthResponse, Category, DiagnosticFixAction, DiagnosticReport,
+    DiagnosticUpdate, LiveStream, SeriesInfoResponse, SeriesItem, VodStream, XtreamClient,
+    XtreamConnectionOptions, XtreamCredentials,
 };
 
 #[derive(Debug, Clone)]
@@ -86,6 +91,10 @@ enum BgEvent {
     },
     UpdateInstalled(String),
     UpdateErr(String),
+    DiagnosticUpdate {
+        run_id: u64,
+        update: DiagnosticUpdate,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -112,9 +121,11 @@ pub struct IptvApp {
 
     creds: Option<XtreamCredentials>,
     account: Option<AccountMeta>,
+    connection_options: XtreamConnectionOptions,
     counts: CatalogCounts,
 
     login: LoginFormState,
+    diagnostics: DiagnosticsWizardState,
     active_tab: NavTab,
     categories: Vec<CategoryRow>,
     selected_category: Option<String>,
@@ -130,6 +141,7 @@ pub struct IptvApp {
 
     sync_status: Option<String>,
     toast_error: Option<String>,
+    toast_error_copied_at: Option<Instant>,
 
     update_state: UpdateUiState,
     show_update_window: bool,
@@ -181,6 +193,8 @@ impl IptvApp {
             .filter(|_| is_smoke)
             .map(SmokeTestDriver::new);
 
+        let connection_options = db.load_connection_options().unwrap_or_default();
+
         let mut app = Self {
             rt,
             db,
@@ -189,8 +203,10 @@ impl IptvApp {
             mpv_init_error,
             creds: None,
             account: None,
+            connection_options,
             counts: CatalogCounts::default(),
             login: LoginFormState::default(),
+            diagnostics: DiagnosticsWizardState::default(),
             active_tab: NavTab::Live,
             categories: Vec::new(),
             selected_category: None,
@@ -204,6 +220,7 @@ impl IptvApp {
             is_fullscreen: false,
             sync_status: None,
             toast_error: None,
+            toast_error_copied_at: None,
             update_state: UpdateUiState::Idle,
             show_update_window: false,
             bg_tx,
@@ -214,6 +231,9 @@ impl IptvApp {
         };
 
         if !is_smoke {
+            if let Some(mpv) = &mut app.player {
+                mpv.apply_network_options(&app.connection_options);
+            }
             app.try_restore_saved_account(&cc.egui_ctx);
             app.start_update_check(&cc.egui_ctx, false);
         }
@@ -501,11 +521,13 @@ impl IptvApp {
     fn start_login(&mut self, ctx: &egui::Context, creds: XtreamCredentials, remember: bool) {
         self.login.busy = true;
         self.login.error = None;
+        self.login.last_attempted_creds = Some(creds.clone());
+        let options = self.connection_options.clone();
         let tx = self.bg_tx.clone();
         let repaint = ctx.clone();
 
         self.rt.spawn(async move {
-            match XtreamClient::new(creds.clone()) {
+            match XtreamClient::with_options(creds.clone(), options) {
                 Ok(client) => match client.authenticate().await {
                     Ok(auth) => {
                         let _ = tx.send(BgEvent::AuthOk {
@@ -526,6 +548,112 @@ impl IptvApp {
         });
     }
 
+    fn start_diagnostics(
+        &mut self,
+        ctx: &egui::Context,
+        creds: XtreamCredentials,
+        remember: bool,
+        from_login: bool,
+        original_error: Option<String>,
+    ) {
+        self.diagnostics.run_id = self.diagnostics.run_id.wrapping_add(1);
+        let run_id = self.diagnostics.run_id;
+        let options = self.connection_options.clone();
+
+        self.diagnostics.open = true;
+        self.diagnostics.creds = Some(creds.clone());
+        self.diagnostics.remember = remember;
+        self.diagnostics.from_login = from_login;
+        self.diagnostics.copied_at = None;
+        self.diagnostics.report = Some(DiagnosticReport::new_initial(
+            &creds,
+            options.clone(),
+            original_error,
+            CURRENT_VERSION,
+        ));
+
+        let tx = self.bg_tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            net_diag::run_diagnostics(creds, options, move |update| {
+                let _ = tx.send(BgEvent::DiagnosticUpdate { run_id, update });
+                repaint.request_repaint();
+            })
+            .await;
+        });
+    }
+
+    fn show_diagnostics_dialog(&mut self, ctx: &egui::Context) {
+        let action = show_diagnostics_wizard(ctx, &mut self.diagnostics, &self.connection_options);
+        match action {
+            DiagnosticsWizardAction::None => {}
+            DiagnosticsWizardAction::Rerun => {
+                if let Some(creds) = self.diagnostics.creds.clone() {
+                    let remember = self.diagnostics.remember;
+                    let from_login = self.diagnostics.from_login;
+                    let orig_err = self
+                        .diagnostics
+                        .report
+                        .as_ref()
+                        .and_then(|r| r.original_error.clone());
+                    self.start_diagnostics(ctx, creds, remember, from_login, orig_err);
+                }
+            }
+            DiagnosticsWizardAction::ResetConnectionOptions => {
+                self.connection_options = XtreamConnectionOptions::default();
+                let _ = self.db.save_connection_options(&self.connection_options);
+                if let Some(mpv) = &mut self.player {
+                    mpv.apply_network_options(&self.connection_options);
+                }
+            }
+            DiagnosticsWizardAction::ApplyFix {
+                mut creds,
+                action,
+                remember,
+                from_login,
+            } => {
+                match action {
+                    DiagnosticFixAction::ApplyOptions(new_opts) => {
+                        self.connection_options = new_opts;
+                    }
+                    DiagnosticFixAction::ChangeBaseUrl {
+                        new_base_url,
+                        options,
+                    } => {
+                        self.connection_options = options;
+                        creds.base_url = new_base_url.clone();
+                        self.login.apply_base_url(&new_base_url);
+                    }
+                }
+                let _ = self.db.save_connection_options(&self.connection_options);
+                if let Some(mpv) = &mut self.player {
+                    mpv.apply_network_options(&self.connection_options);
+                }
+                self.diagnostics.open = false;
+
+                if from_login || self.creds.is_none() {
+                    self.start_login(ctx, creds, remember);
+                } else {
+                    if let Some(acc) = &mut self.account {
+                        if acc.base_url != creds.base_url {
+                            let old_key = acc.account_key();
+                            acc.base_url = creds.base_url.clone();
+                            if !self.is_ephemeral_db {
+                                let _ = credentials::delete_password(&old_key);
+                                let _ =
+                                    credentials::save_password(&acc.account_key(), &creds.password);
+                            }
+                            let _ = self.db.save_account_meta(acc);
+                        }
+                    }
+                    self.creds = Some(creds);
+                    self.toast_error = None;
+                    self.start_catalog_sync(ctx);
+                }
+            }
+        }
+    }
+
     fn start_catalog_sync(&mut self, ctx: &egui::Context) {
         let Some(creds) = self.creds.clone() else {
             return;
@@ -536,11 +664,12 @@ impl IptvApp {
         self.sync_status = Some("Synchronisation du catalogue...".to_string());
         self.toast_error = None;
 
+        let options = self.connection_options.clone();
         let tx = self.bg_tx.clone();
         let repaint = ctx.clone();
 
         self.rt.spawn(async move {
-            let client = match XtreamClient::new(creds) {
+            let client = match XtreamClient::with_options(creds, options) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tx.send(BgEvent::SyncErr(e.to_string()));
@@ -609,10 +738,11 @@ impl IptvApp {
             selected_season: None,
         });
 
+        let options = self.connection_options.clone();
         let tx = self.bg_tx.clone();
         let repaint = ctx.clone();
         self.rt.spawn(async move {
-            match XtreamClient::new(creds) {
+            match XtreamClient::with_options(creds, options) {
                 Ok(client) => match client.get_series_info(series_id).await {
                     Ok(info) => {
                         let _ = tx.send(BgEvent::SeriesInfoOk { series_id, info });
@@ -854,6 +984,13 @@ impl IptvApp {
                 BgEvent::UpdateErr(e) => {
                     self.update_state = UpdateUiState::Error(e);
                     self.show_update_window = true;
+                }
+                BgEvent::DiagnosticUpdate { run_id, update } => {
+                    if run_id == self.diagnostics.run_id {
+                        if let Some(report) = &mut self.diagnostics.report {
+                            report.apply_update(update);
+                        }
+                    }
                 }
             }
         }
@@ -1442,13 +1579,27 @@ impl eframe::App for IptvApp {
 
         // Show Login view if not authenticated
         if self.creds.is_none() {
+            let modal_open = self.diagnostics.open || self.show_update_window;
             egui::CentralPanel::default().show(ctx, |ui| {
-                if let LoginAction::Submit { creds, remember } =
-                    show_login_view(ui, &mut self.login)
-                {
-                    self.start_login(ctx, creds, remember);
+                match show_login_view(ui, &mut self.login, &self.connection_options, modal_open) {
+                    LoginAction::None => {}
+                    LoginAction::Submit { creds, remember } => {
+                        self.start_login(ctx, creds, remember);
+                    }
+                    LoginAction::Diagnose { creds, remember } => {
+                        let err = self.login.error.clone();
+                        self.start_diagnostics(ctx, creds, remember, true, err);
+                    }
+                    LoginAction::ResetConnectionOptions => {
+                        self.connection_options = XtreamConnectionOptions::default();
+                        let _ = self.db.save_connection_options(&self.connection_options);
+                        if let Some(mpv) = &mut self.player {
+                            mpv.apply_network_options(&self.connection_options);
+                        }
+                    }
                 }
             });
+            self.show_diagnostics_dialog(ctx);
             self.show_update_dialog(ctx);
             return;
         }
@@ -1542,6 +1693,10 @@ impl eframe::App for IptvApp {
                                 let _ = self.db.clear_account_and_catalog();
                                 self.creds = None;
                                 self.account = None;
+                                self.connection_options = XtreamConnectionOptions::default();
+                                if let Some(mpv) = &mut self.player {
+                                    mpv.apply_network_options(&self.connection_options);
+                                }
                                 self.entries.clear();
                                 self.categories.clear();
                                 self.series_view = None;
@@ -1589,15 +1744,81 @@ impl eframe::App for IptvApp {
                 });
         }
 
-        // Optional toast error bar
+        // Optional toast error bar with full details + diagnostic wizard trigger
         if let Some(err) = self.toast_error.clone() {
+            let copied_recently = self
+                .toast_error_copied_at
+                .map(|t| t.elapsed() < Duration::from_secs(3))
+                .unwrap_or(false);
+            if copied_recently {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+
             egui::TopBottomPanel::bottom("toast_error").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(err).color(Color32::from_rgb(248, 113, 113)));
-                    if ui.small_button("Fermer").clicked() {
-                        self.toast_error = None;
-                    }
-                });
+                Frame::new()
+                    .fill(Color32::from_rgb(44, 18, 22))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 28, 28)))
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let first_line = err.lines().next().unwrap_or(&err);
+                            ui.label(
+                                RichText::new(first_line)
+                                    .strong()
+                                    .color(Color32::from_rgb(252, 165, 165)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Fermer").clicked() {
+                                    self.toast_error = None;
+                                }
+                                let copy_label = if copied_recently {
+                                    "✓ Copié"
+                                } else {
+                                    "📋 Copier"
+                                };
+                                if ui.small_button(copy_label).clicked() {
+                                    copy_text_to_clipboard(ctx, &err);
+                                    self.toast_error_copied_at = Some(Instant::now());
+                                }
+                                if let Some(creds) = self.creds.clone() {
+                                    let diag_btn = egui::Button::new(
+                                        RichText::new("🔍 Diagnostiquer")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(217, 119, 6));
+                                    if ui.add(diag_btn).clicked() {
+                                        self.start_diagnostics(
+                                            ctx,
+                                            creds,
+                                            true,
+                                            false,
+                                            Some(err.clone()),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+
+                        if err.contains('\n') {
+                            ui.add_space(4.0);
+                            ScrollArea::vertical()
+                                .id_salt("toast_error_details_scroll")
+                                .max_height(110.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let mut readonly: &str = &err;
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut readonly)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(err.lines().count().clamp(2, 6)),
+                                    );
+                                });
+                        }
+                    });
             });
         }
 
@@ -1683,6 +1904,7 @@ impl eframe::App for IptvApp {
                 }
             });
 
+        self.show_diagnostics_dialog(ctx);
         self.show_update_dialog(ctx);
     }
 

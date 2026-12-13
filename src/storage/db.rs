@@ -4,7 +4,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::xtream::{Category, LiveStream, SeriesItem, VodStream};
+use crate::xtream::{
+    Category, LiveStream, SeriesItem, VodStream, XtreamConnectionOptions,
+};
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -189,6 +191,11 @@ impl CatalogDb {
                 name,
                 tokenize = 'unicode61'
             );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
         Ok(())
@@ -251,10 +258,38 @@ impl CatalogDb {
             DELETE FROM vod_streams;
             DELETE FROM series;
             DELETE FROM catalog_fts;
+            DELETE FROM app_settings WHERE key = 'connection_options';
             ",
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn save_connection_options(
+        &self,
+        options: &XtreamConnectionOptions,
+    ) -> Result<(), StorageError> {
+        let json = serde_json::to_string(options).unwrap_or_else(|_| "{}".to_string());
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('connection_options', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_connection_options(&self) -> Result<XtreamConnectionOptions, StorageError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'connection_options'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -787,5 +822,23 @@ mod tests {
         assert_eq!(favs[0].item_id, 304);
         assert!(!db.toggle_favorite(CatalogKind::Live, 304).unwrap());
         assert!(db.query_entries(None, None, "", true, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn connection_options_round_trip_and_clear() {
+        let mut db = CatalogDb::open_in_memory().expect("in-memory db");
+        assert!(db.load_connection_options().unwrap().is_default());
+
+        let custom = XtreamConnectionOptions {
+            bypass_proxy: true,
+            custom_proxy: Some("http://127.0.0.1:8888".to_string()),
+            user_agent: Some("IPTVSmartersPlayer".to_string()),
+            accept_invalid_certs: true,
+        };
+        db.save_connection_options(&custom).unwrap();
+        assert_eq!(db.load_connection_options().unwrap(), custom);
+
+        db.clear_account_and_catalog().unwrap();
+        assert!(db.load_connection_options().unwrap().is_default());
     }
 }
