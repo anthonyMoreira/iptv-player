@@ -1,5 +1,6 @@
-use egui::{Align, Color32, Frame, Layout, RichText, TextEdit, Ui, Vec2};
+use egui::{Align, Color32, Frame, Layout, RichText, Ui, Vec2};
 
+use crate::ui::text_menu::text_edit_with_context_menu;
 use crate::xtream::XtreamCredentials;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,11 +93,10 @@ pub fn show_login_view(ui: &mut Ui, state: &mut LoginFormState) -> LoginAction {
                                 RichText::new("URL du fournisseur (get.php ou player_api.php)")
                                     .color(Color32::from_rgb(203, 213, 225)),
                             );
-                            ui.add(
-                                TextEdit::singleline(&mut state.m3u_url)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("http://hote:port/get.php?username=...&password=...&type=m3u"),
-                            );
+                            text_edit_with_context_menu(ui, &mut state.m3u_url, false, |edit| {
+                                edit.desired_width(f32::INFINITY)
+                                    .hint_text("http://hote:port/get.php?username=...&password=...&type=m3u")
+                            });
                             if let Ok(preview) = XtreamCredentials::from_xtream_url(&state.m3u_url) {
                                 ui.add_space(4.0);
                                 ui.label(
@@ -111,24 +111,20 @@ pub fn show_login_view(ui: &mut Ui, state: &mut LoginFormState) -> LoginAction {
                         }
                         LoginMode::Manual => {
                             ui.label("URL du serveur (ex. http://hote:2082)");
-                            ui.add(
-                                TextEdit::singleline(&mut state.server_url)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("http://hote:2082"),
-                            );
+                            text_edit_with_context_menu(ui, &mut state.server_url, false, |edit| {
+                                edit.desired_width(f32::INFINITY)
+                                    .hint_text("http://hote:2082")
+                            });
                             ui.add_space(6.0);
                             ui.label("Nom d'utilisateur");
-                            ui.add(
-                                TextEdit::singleline(&mut state.username)
-                                    .desired_width(f32::INFINITY),
-                            );
+                            text_edit_with_context_menu(ui, &mut state.username, false, |edit| {
+                                edit.desired_width(f32::INFINITY)
+                            });
                             ui.add_space(6.0);
                             ui.label("Mot de passe");
-                            ui.add(
-                                TextEdit::singleline(&mut state.password)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
+                            text_edit_with_context_menu(ui, &mut state.password, true, |edit| {
+                                edit.desired_width(f32::INFINITY)
+                            });
                         }
                     }
 

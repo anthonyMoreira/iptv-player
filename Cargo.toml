@@ -7,6 +7,7 @@ description = "Pure Rust Windows desktop IPTV player for Xtream Codes API with e
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.31"
+arboard = { version = "3", default-features = false }
 libloading = "0.8"
 
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }

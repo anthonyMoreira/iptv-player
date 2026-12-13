@@ -1,7 +1,8 @@
-use egui::{Color32, ComboBox, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
+use egui::{Color32, ComboBox, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
 
 use crate::storage::{CatalogEntry, CatalogKind, CategoryRow, ThumbnailCache};
 use crate::ui::bidi::display_bidi;
+use crate::ui::text_menu::text_edit_with_context_menu;
 
 pub enum BrowserAction {
     None,
@@ -41,11 +42,10 @@ pub fn show_browser_sidebar(
                 .width(ui.available_width() - 4.0)
                 .selected_text(selected_label)
                 .show_ui(ui, |ui| {
-                    ui.add(
-                        TextEdit::singleline(category_filter)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Filtrer les catégories..."),
-                    );
+                    text_edit_with_context_menu(ui, category_filter, false, |edit| {
+                        edit.desired_width(f32::INFINITY)
+                            .hint_text("Filtrer les catégories...")
+                    });
                     ui.separator();
                     if ui
                         .selectable_label(selected_category.is_none(), format!("Tout — {}", kind.label()))

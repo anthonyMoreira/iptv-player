@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use eframe::glow;
-use egui::{Align, Color32, Layout, RichText, TextEdit};
+use egui::{Align, Color32, Layout, RichText};
 use tokio::runtime::Runtime;
 
 use crate::player::MpvPlayer;
@@ -1484,10 +1484,14 @@ impl eframe::App for IptvApp {
                         }
 
                         ui.separator();
-                        let search_resp = ui.add(
-                            TextEdit::singleline(&mut self.search_query)
-                                .desired_width(185.0)
-                                .hint_text("Rechercher (55 000+ titres)..."),
+                        let search_resp = crate::ui::text_menu::text_edit_with_context_menu(
+                            ui,
+                            &mut self.search_query,
+                            false,
+                            |edit| {
+                                edit.desired_width(185.0)
+                                    .hint_text("Rechercher (55 000+ titres)...")
+                            },
                         );
                         if search_resp.changed() {
                             self.reload_entries();
